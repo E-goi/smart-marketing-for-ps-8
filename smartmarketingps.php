@@ -190,7 +190,7 @@ class SmartMarketingPs extends Module
 		// Module metadata
 		$this->name = 'smartmarketingps';
 	    $this->tab = 'advertising_marketing';
-	    $this->version = '3.2.5';
+	    $this->version = '3.2.6';
 	    $this->author = 'E-goi';
 	    $this->need_instance = 1;
 	    $this->ps_versions_compliancy = array('min' => '1.7', 'max' => _PS_VERSION_);
@@ -222,12 +222,6 @@ class SmartMarketingPs extends Module
 	      	$this->warning = $warning_message;
 	    }
 
-        if(!empty(Tools::getValue('smart_api_key')) && !empty($_POST['egoi_client_id'])) {
-            $this->addClientId($_POST);
-            $this->enableMenus();
-        }
-
-        $this->validateApiKey();
 
         // check newsletter submissions anywhere
 		//$this->checkNewsletterSubmissions();
@@ -1208,6 +1202,13 @@ class SmartMarketingPs extends Module
 	 */
 	public function getContent()
 	{
+        if (!$this->isAuthorizedAdminRequest()) {
+            header('HTTP/1.1 403 Forbidden');
+            exit;
+        }
+
+        // AJAX API key validation (from config.js)
+        $this->validateApiKey();
 
 	    // Handle Debug Mode - Both AJAX (from toggle) and form submission (from button)
 	    // Works exactly like API Key validation
@@ -1240,13 +1241,16 @@ class SmartMarketingPs extends Module
 
 	    if (Tools::isSubmit('submit_api_key')) {
 
-	    	$api_key = Tools::getValue('smart_api_key');
+	    	$api_key = trim((string) Tools::getValue('smart_api_key'));
+            $client_id = $api_key ? $this->getClientIdFromApiKey($api_key) : 0;
 
-	    	if (!$api_key)
+            if ($client_id <= 0) {
                 $this->error_msg = $this->displayError($this->l('Indicate correct API key.'));
-
-	        if (!sizeof($this->_errors)) {
-                Configuration::updateValue('smart_api_key', ($api_key));
+            } else {
+                Configuration::updateValue('smart_api_key', $api_key);
+                $this->apiv3->setApiKey($api_key);
+                $this->addClientId($client_id);
+                $this->enableMenus();
                 $this->transactionalApi = new TransactionalApi();
                 $this->transactionalApi->enableClient();
                 // Success message is shown via AJAX inline (config.js), not here
@@ -1281,13 +1285,102 @@ class SmartMarketingPs extends Module
 	    return $this->display($this->name, 'views/templates/admin/config.tpl');
 	}
 
-	/**
-	 * Validate Api Key
-	 *
-	 * @return void
-	 */
-	public function validateApiKey()
-	{
+    /**
+     * Check that the current request comes from a logged-in employee, in the
+     * back office, with module configuration rights and a valid admin token.
+     *
+     * @return bool
+     */
+    private function isAuthorizedAdminRequest()
+    {
+        $context = Context::getContext();
+
+        if (!isset($context->controller) || $context->controller->controller_type !== 'admin') {
+            return false;
+        }
+
+        if (!isset($context->employee) || !Validate::isLoadedObject($context->employee) || !$context->employee->isLoggedBack()) {
+            return false;
+        }
+
+        if (!Module::getPermissionStatic($this->id, 'configure', $context->employee)) {
+            return false;
+        }
+
+        return $this->isValidAdminToken($context->employee);
+    }
+
+    /**
+     * Validate the admin CSRF token: legacy "token" (AdminModules) or
+     * Symfony "_token" (module configure route on PS 8/9)
+     *
+     * @param Employee $employee
+     * @return bool
+     */
+    private function isValidAdminToken($employee)
+    {
+        $token = (string) Tools::getValue('token');
+        if ($token !== '' && hash_equals(Tools::getAdminTokenLite('AdminModules'), $token)) {
+            return true;
+        }
+
+        $symfonyToken = (string) Tools::getValue('_token');
+        if ($symfonyToken === '' || !class_exists('\\PrestaShop\\PrestaShop\\Adapter\\SymfonyContainer')) {
+            return false;
+        }
+
+        try {
+            $container = \PrestaShop\PrestaShop\Adapter\SymfonyContainer::getInstance();
+            if (!$container) {
+                return false;
+            }
+
+            // PS 9: same validator the core uses for back office URLs
+            $userTokenManager = 'PrestaShopBundle\\Security\\Admin\\UserTokenManager';
+            if ($container->has($userTokenManager)) {
+                return (bool) $container->get($userTokenManager)->isTokenValid();
+            }
+
+            // PS 8: CSRF token bound to the employee e-mail (user identifier)
+            foreach (array('Symfony\\Component\\Security\\Csrf\\CsrfTokenManagerInterface', 'security.csrf.token_manager') as $serviceId) {
+                if ($container->has($serviceId)) {
+                    return $container->get($serviceId)->isTokenValid(
+                        new \Symfony\Component\Security\Csrf\CsrfToken($employee->email, $symfonyToken)
+                    );
+                }
+            }
+        } catch (Exception $e) {
+            return false;
+        }
+
+        return false;
+    }
+
+    /**
+     * Resolve the E-goi client ID for the given API key through APIv3
+     *
+     * @param string $api_key
+     * @return int
+     */
+    private function getClientIdFromApiKey($api_key)
+    {
+        $this->apiv3->setApiKey($api_key);
+        $clientData = $this->apiv3->getMyAccount();
+
+        if (empty($clientData['general_info']['client_id'])) {
+            return 0;
+        }
+
+        return (int) $clientData['general_info']['client_id'];
+    }
+
+    /**
+     * Validate Api Key (back office only, called from getContent)
+     *
+     * @return void
+     */
+    private function validateApiKey()
+    {
 		if(!empty(Tools::getValue("api_key"))) {
             $this->apiv3->setApiKey(Tools::getValue("api_key"));
             $cache_id = 'getMyAccount::'.$this->apiv3->getApiKey();
@@ -3425,23 +3518,37 @@ class SmartMarketingPs extends Module
     }
 
     /**
-     * Add new Client ID
+     * Save the Client ID on the existing configuration row (or create it)
      *
-     * @param array $post
+     * @param int $client_id
      * @return bool
      */
-    private function addClientId($post)
+    private function addClientId($client_id)
     {
-    	// clean table
-		Db::getInstance()->execute('TRUNCATE TABLE '._DB_PREFIX_.'egoi');
-		// then insert new data
-		Db::getInstance()->insert('egoi',
-			array(
-				'client_id' => (int)$post['egoi_client_id']
-			)
-		);
-		return true;
-	}
+        $client_id = (int) $client_id;
+        if ($client_id <= 0) {
+            return false;
+        }
+
+        $db = Db::getInstance();
+        $exists = (int) $db->getValue('SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'egoi`');
+
+        if ($exists > 0) {
+            return $db->update('egoi', array('client_id' => $client_id));
+        }
+
+        return $db->insert(
+            'egoi',
+            array(
+                'client_id' => $client_id,
+                'list_id' => 0,
+                'sync' => 0,
+                'total' => '0',
+                'role' => '',
+                'estado' => 0,
+            )
+        );
+    }
 
     //Function to Sync Order By APIv3
     private function syncOrderAPI($params) {
